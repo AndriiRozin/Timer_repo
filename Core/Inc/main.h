@@ -61,6 +61,7 @@ void Error_Handler(void);
 #define IN1_GPIO_Port GPIOA
 #define IN2_Pin GPIO_PIN_4
 #define IN2_GPIO_Port GPIOA
+#define IN2_EXTI_IRQn EXTI4_15_IRQn
 #define OUT1_Pin GPIO_PIN_5
 #define OUT1_GPIO_Port GPIOA
 #define OUT2_Pin GPIO_PIN_6
