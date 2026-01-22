@@ -1,197 +1,249 @@
+# IGNITION STM32F070 – README (English Version)
 
-### State Machine Overview
-Total available 4 states:
-|State         | Description                  |
-|--------------|------------------------------|
-|INIT          |init board                    |
-|WAITING_SPARK |waiting coil charge activate  |
-|SINGLE_SPARK  |single-sparking process       |
-|MULTI_SPARK   |multiple-sparking process     |
+> **Project**: Inductive ignition control for a 2‑stroke moped engine running on STM32F070F6P6.
+> **Architecture**: `FSM (Finite State Machine)` + interval scheduler on `TIM16` + period measurement on `TIM14` + centralized coil control module `coil_control`.
+
+---
+
+## 1. System Overview
+
+The system generates a precise *dwell → spark → recovery* ignition sequence synchronized with the actual crankshaft period measured by **TIM14** (1 µs/tick). All time‑critical one‑shot intervals (pre‑dwell delay, dwell duration, spark window, recovery time, and inter‑spark gap for multi‑spark) are produced by **TIM16** (also 1 µs/tick).
+
+Coil driving is managed **only** inside `coil_control.[ch]`, ensuring safety and isolation:
+- `COIL_StartDwell()` — energize the primary coil (start charging),
+- `COIL_SparkEdge()` — cut the current (falling edge → spark),
+- `COIL_SetSafeOff()/COIL_StopAll()` — enforce safe coil OFF.
+
+---
+
+## 2. Hardware Interfaces and GPIO
+
+- **IN2 (PA4, EXTI)** — crank sensor input; falling edge indicates the end of the previous period.
+- **TAHOMETER (PB1)** — mirrors IN2 for an external tachometer.
+- **OUT1 (PA5), OUT2 (PA6)** — coil driver outputs (both set/reset together).
+
+---
+
+## 3. Timers & IRQ Priorities
+
+- **TIM14** — free‑running period counter (16‑bit + overflow counter). Snapshot: current counter + number of overflows.
+- **TIM16** — accurate one‑shot timing engine used by the FSM.
+- **IRQ priorities** (from `main.c`):
+  - `EXTI4_15_IRQn` — priority 0 (highest),
+  - `TIM16_IRQn` — priority 1,
+  - `TIM14_IRQn` — priority 2.
+
+```c
+// HAL_TIM_PeriodElapsedCallback() routes TIM16 events to our handler
+if (htim->Instance == TIM16) {
+    TIM16_PeriodElapsedHandler();
+} else if (htim->Instance == TIM14) {
+    tim14_overflows++;
+}
+```
 
 
-```plantuml 
+## 4. Finite State Machine (FSM)
+
+| State           | Description                                      |
+|-----------------|--------------------------------------------------|
+| `INIT`          | Initial hardware/peripheral setup                |
+| `WAITING_SPARK` | Idle between ignition cycles; compute RPM        |
+| `SINGLE_SPARK`  | Single spark sequence                            |
+| `MULTI_SPARK`   | Multi‑spark packet (3 sparks for low RPM)        |
+
+```plantuml
 @startuml FSM
 [*] --> INIT
-
-INIT  --> WAITING_SPARK : init complete
-WAITING_SPARK --> MULTI_SPARK   : [ rpm <= 480 ]
-WAITING_SPARK --> SINGLE_SPARK  : [ rpm >  480 ]
-
-MULTI_SPARK   --> WAITING_SPARK : [ 3 spark_done ]
-SINGLE_SPARK  --> WAITING_SPARK : [ 1 spark_done ]
+INIT --> WAITING_SPARK : init complete
+WAITING_SPARK --> MULTI_SPARK  : [ rpm <= RPM_MULTI_THRESHOLD ]
+WAITING_SPARK --> SINGLE_SPARK : [ rpm >  RPM_MULTI_THRESHOLD ]
+MULTI_SPARK  --> WAITING_SPARK : [ packet_done ]
+SINGLE_SPARK --> WAITING_SPARK : [ single_done ]
 @enduml
 ```
 
 
-### Function run_state_init()
-```plantuml 
-@startuml run_state_idle
-start
-    : init ports;
-    : init timers;
-    : init IRQ;
-    :set_state(WAITING_SPARK)
-    first_execution = true;
-stop
-@enduml
+## 5. TIM16 Timer Roles (Single‑Shot Interval Router)
+
+Defined in `tim_scheduler.h`:
+
+```c
+typedef enum {
+  TIMER_ROLE_NONE = 0,
+  TIMER_ROLE_DELAY_START,      // delay -> start dwell
+  TIMER_ROLE_DELAY_CHUNK,      // long delays split into chunks
+  TIMER_ROLE_DWELL_END,        // end of dwell → spark edge
+  TIMER_ROLE_SPARK_END,        // end of spark window → recovery
+  TIMER_ROLE_RECOVERY,         // coil recovery interval
+  TIMER_ROLE_GAP_NEXT_DWELL    // multi-spark gap before next dwell
+} TimerRole;
 ```
 
-### Function run_state_waiting_spark()
-```plantuml 
-@startuml run_state_waiting_spark
+ISR dispatch logic:
+
+```plantuml
+@startuml TIM16_Roles
 start
-if (first_execution = true ?) then (yes)
-    :first_execution = false; 
-    :result = ignitionAngleCalculation(rpm); 
-     
-else (no)
-endif
+    :Disable TIM16 IT; Disable TIM16;
+    :Clear TIM Update flag;
+    :Clear NVIC Pending IRQ;
 
-if (current_angle = result ?) then (yes)
-    if (rpm <= 480) then (yes)
-        :set_state(MULTI_SPARK)
-        first_execution = true;
-    else (no)
-        :set_state(SINGLE_SPARK)
-        first_execution = true;
-    endif
-else (no)
-endif
-stop
-@enduml
-```
-
-### Function run_state_SingleSpark()
-```plantuml 
-@startuml run_state_SingleSpark
-start
-if (first_execution = true ?) then (yes)
-    :first_execution = false;
-    :OUT1_pin = HIGH, OUT2_pin = HIGH; 
-    :timeCharge = get_timeCharge();    
-    :start_timer(timeCharge);
-else (no)
-endif
-
-if (timer_expired >= timeCharge  ?) then (yes)
-    :OUT1_pin = LOW, OUT2_pin = LOW;
-    :set_state(WAITING_SPARK)
-    first_execution = true;
-else (no)
-endif
-
-stop
-@enduml
-```
-
-### Function run_state_MultiSpark()
-```plantuml 
-@startuml run_state_MultiSpark
-start
-if (first execution = true ?) then (yes)
-    :first_execution = false;
-    :multi_counter = 3;  
-    :timeCharge_us = get_timeCharge();
-    :interval_us  = get_interval();    
-else (no)
-endif
-
-' MultiSpark cycle
-while (multi_counter > 0 ?) is (yes)
-    :OUT1_pin = HIGH, OUT2 = HIGH;
-    :start_timer(timeCharge_us);
-
-    ' Waiting dwell
-    if (timer_expired >= timeCharge_us ?) then (yes)        
-        : OUT1_pin = LOW, OUT2_pin = LOW;
-        : multi_counter = multi_counter - 1;
-        
-        ' Delay between sparks
-        if (multi_counter > 0 ?) then (yes)
-            : start_timer(interval_us);
-            
-            if (timer_expired >= interval_us?) then (yes)
-                ' continue next spark;
-            else (no)
-                : wait interval;
-            endif
-
+    if (current_timer_role = DELAY_START) then (yes)
+        :FSM_OnDelayStartElapsed();
+    else if (current_timer_role = DELAY_CHUNK) then(yes)
+        if (remaining_delay_us > 0) then (yes)
+            :schedule next chunk;
         else (no)
+            :FSM_OnDelayStartElapsed();
         endif
-
-    else (no)
-        : waiting time_charge;
+    else if (current_timer_role = DWELL_END) then (yes)
+        :FSM_OnDwellEndElapsed();
+    else if (current_timer_role = SPARK_END) then (yes)
+        :FSM_OnSparkEndElapsed();
+    else if (current_timer_role = RECOVERY) then (yes)
+        :FSM_OnRecoveryElapsed();
+    else if (current_timer_role = GAP_NEXT_DWELL) then (yes)
+        :FSM_OnGapNextDwellElapsed();
+    else ()
+        :noop;
     endif
 
-endwhile
-
-:set_state(WAITING_SPARK)
-first_execution = true;   
 stop
 @enduml
 ```
 
-### Function HAL_GPIO_EXTI_Callback(GPIO_Pin == IN2_Pin)
+## 6. Event Flow (Single / Multi Spark)
 
-```plantuml 
-@startuml EXTI_IN2_activity
-title EXTI Callback: HAL_GPIO_EXTI_Callback(GPIO_Pin == IN2_Pin)
+### 6.1. Single Spark
+1. **Period measurement**: EXTI(IN2↓) → `read_period_snapshot()` → `period_us`.
+2. **FSM**: `FSM_new_period(period_us)` → compute RPM → choose branch.
+3. **Delay until dwell**: `TM_schedule_delay_us(delay)` (auto chunking if needed).
+4. **Start dwell** (`DELAY_START`): `COIL_StartDwell()` → arm dwell timer.
+5. **Spark edge** (`DWELL_END`): `COIL_SparkEdge()` → arm spark timer.
+6. **Spark end** (`SPARK_END`): coil safe‑off → arm recovery timer.
+7. **Recovery end**: return to `WAITING_SPARK`.
 
-start
-if (GPIO_Pin == IN2_Pin?) then (yes)
-  :state = HAL_GPIO_ReadPin(IN2_GPIO_Port, IN2_Pin);
+### 6.2. Multi‑Spark
+- Additional sparks follow the sequence: 
+  `RECOVERY → GAP_NEXT_DWELL → DWELL_END → SPARK_END` until `done == total`.
 
-  if (state == HIGH ?) then (HIGH)
-    :TAHOMETER_pin = HIGH;
-  else (LOW)
-    :TAHOMETER_pin = LOW;
-  endif
+---
 
-  :last_edge_us = get_TIM14();
+## 7. Timing Computation (Angles → Microseconds)
 
-  if (state == LOW?) then (fall)
-    :now_us = TIM14 CNT;
-    if (have_first_fall?) then (true)
-      :last_period_us = now_us;
-      if (200 < last_period_us < 1_000_000) then (valid)
-        :last_rpm = 60 * 1e6 / last_period_us;
-      else (invalid)
-        note right
-          Період поза допустимим діапазоном — RPM не оновлюємо
-        end note
-      endif
-    else (first fall)
-      note right
-        Перша падуча грань: період ще невідомий
-      end note
-    endif
+- **Sensor offset** (`TDC_SENSOR_OFFSET_DEG = +4 ATDC`):
+  ```c
+  corrected_sensor_deg = selected_deg - TDC_SENSOR_OFFSET_DEG;
+  ```
 
-    :have_first_fall = true;
-    :TIM14 CNT = 0; ' __HAL_TIM_SET_COUNTER
-    :tim14_overflows = 0;
-  else (rise or level)
-    note right
-      На підйомі: лише дзеркалимо IN2 → TAHOMETER,
-      період не перераховується
-    end note
-  endif
+- **1 engine degree in µs**:
+  ```c
+  one_degree_us = (period_us + 180) / 360;
+  ```
 
-else (no)
-  note right
-    Інший пін: ISR нічого не робить
-  end note
-endif
-stop
+- **Absolute spark moment in current period**:
+  ```c
+  t_spark_us = (corrected_sensor_deg * one_degree_us) % period_us;
+  ```
 
-legend left
-  **Позначення**
-  - SET/RESET — рівень IN2
-  - edge_us = (overflows << 16) | CNT
-  - RPM обчислюється лише на падучій грані (RESET)
-  - Діапазон валідності: (200; 1_000_000) мікросекунд
-endlegend
-@enduml
+- **Dwell duration**:
+  ```c
+  dwell_us = min(DWELL_PULSE_US, period_us * DWELL_MAX_FRACTION);
+  ```
+
+- **Spark window**:
+  ```c
+  spark_us = clamp(SPARK_PULSE_US, 0 .. (period_us - t_spark_us));
+  ```
+
+- **Dwell start relative to current time**:
+  ```c
+  dwell_start_us = (t_spark_us > dwell_us) ? (t_spark_us - dwell_us) : 0;
+  delay_from_now = (dwell_start_us > now_us)
+                   ? dwell_start_us - now_us
+                   : (period_us - now_us + dwell_start_us);
+  ```
+
+---
+
+## 8. Safety & Robustness (TIM16 IRQ + NVIC)
+
+To avoid phantom interrupts and race conditions:
+- On **arming**: clear TIM16 update flag + clear NVIC pending.
+- On **cancellation**: disable IT, clear TIM flag, clear NVIC pending, stop timer.
+- On **ISR entry**: clear update + clear pending again for idempotent behavior.
+
+---
+
+## 9. Configuration Constants (2‑Stroke Moped Engine)
+
+```c
+#define TIMER_TICK_US               1u
+#define RPM_COEFF_INT               60000000u
+#define PERIOD_MIN_US               200u
+#define PERIOD_MAX_US               1000000u
+#define RPM_MULTI_THRESHOLD         480u
+#define TDC_SENSOR_OFFSET_DEG       4
+#define DWELL_MAX_FRACTION          0.30f
+#define DWELL_MAX_FRACTION_Q15      9830u
+#define DWELL_PULSE_US              2000u
+#define SPARK_PULSE_US              150u
+#define SINGLE_PULSE                1
+#define MULTI_PULSES                3
+#define MS_COIL_RECOVERY_US         200u
 ```
+
+---
+## 10. Public API
+
+### From `tim_scheduler`
+- `TM_schedule_delay_us()`
+- `TM_schedule_after_us16()`
+- `TM_cancel_current_delay()`
+- `TIM16_PeriodElapsedHandler()`
+
+### From `fsm`
+- `FSM_new_period()`
+- `FSM_OnDelayStartElapsed()`
+- `FSM_OnDwellEndElapsed()`
+- `FSM_OnSparkEndElapsed()`
+- `FSM_OnRecoveryElapsed()`
+- `FSM_OnGapNextDwellElapsed()`
+
+### From `coil_control`
+- `COIL_StartDwell()`
+- `COIL_SparkEdge()`
+- `COIL_SetSafeOff()`
+- `COIL_StopAll()`
+
+---
+
+## 11. HAL Integration
+
+- `HAL_GPIO_EXTI_Callback(IN2_Pin)` mirrors IN2, computes period, resets TIM14.
+- `HAL_TIM_PeriodElapsedCallback()` routes TIM16/TIM14 to their handlers.
+
+---
+
+## 12. Debugging & Validation
+
+- Use oscilloscope on OUT1/OUT2.
+- Toggle debug GPIO inside TIM16 ISR to verify exact number of interrupts.
+- Perform `TM_internal_stop()` near expiration to verify clean cancellation.
+
+---
+
+## 13. Author
+
+**ARozin** (© 2025–2026)
+
+---
+
+## 14. Maintenance Notes
+
+Keep README synchronized with FSM and scheduler source files.
+
 
 
 

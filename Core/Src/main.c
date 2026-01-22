@@ -28,6 +28,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdbool.h>
+#include "fsm.h"
+#include "tim_scheduler.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -37,11 +39,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define TIMER_TICK_US 1.0f             // 1 uS
-#define RPM_COEFF (60.0f * (1000000.0f / TIMER_TICK_US)) // 60 * 1e6 = 60,000,000
 
-#define PERIOD_MIN_US   200u
-#define PERIOD_MAX_US   1000000u
 
 
 /* USER CODE END PD */
@@ -62,19 +60,17 @@ void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
 static inline uint32_t read_period_snapshot(void);
 static inline void mirror_in2_to_tachometer(GPIO_PinState state);
-static inline void update_rpm_if_needed(void);
 static inline void tim_atomic_clear(TIM_HandleTypeDef *htim, volatile uint32_t *overflow_counter);
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
-static volatile bool is_first_fall = false;  // flag: first time on start
-static volatile bool is_rpm_update_needed  = false;
-
-static volatile uint32_t last_period_us = 0;
-static volatile uint32_t tim14_overflows = 0; // timer overflow counter
-static volatile float last_rpm = 0.0f;
+static volatile bool have_prev_fall = false;
+static volatile bool period_updated = false;
+volatile uint32_t tim14_overflows = 0; // timer overflow counter
+volatile uint32_t period_us = 0;
 
 /* USER CODE END 0 */
 
@@ -96,13 +92,11 @@ int main(void)
 
   /* USER CODE BEGIN Init */
 
-  // initialization variables
-  is_first_fall = false;
-  is_rpm_update_needed = false;
-
-  last_period_us  = 0;
-  last_rpm        = 0.0f;
-  tim14_overflows = 0;
+  	  // initialization variables
+  	  have_prev_fall = false;
+  	  period_updated = false;
+  	  tim14_overflows = 0;
+  	  period_us = 0;
 
 
   /* USER CODE END Init */
@@ -111,6 +105,15 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
+
+  	  HAL_NVIC_SetPriority(EXTI4_15_IRQn, 0, 0);	// more important: IN2_pin
+  	  HAL_NVIC_EnableIRQ(EXTI4_15_IRQn);
+
+  	  HAL_NVIC_SetPriority(TIM16_IRQn, 1, 0);		// important interval timer
+  	  HAL_NVIC_EnableIRQ(TIM16_IRQn);
+
+  	  HAL_NVIC_SetPriority(TIM14_IRQn, 2, 0);		// not important period counter
+  	  HAL_NVIC_EnableIRQ(TIM14_IRQn);
 
   /* USER CODE END SysInit */
 
@@ -121,6 +124,7 @@ int main(void)
   MX_USART1_UART_Init();
   MX_IWDG_Init();
   MX_TIM14_Init();
+  MX_TIM16_Init();
   /* USER CODE BEGIN 2 */
 
   // start tim14, tick = 1 us
@@ -135,9 +139,10 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-
-	  update_rpm_if_needed();
-
+	  if(period_updated) {
+		  FSM_new_period(period_us);
+		  period_updated = false;
+	  }
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
@@ -204,19 +209,17 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     	// 1) Mirroring IN2 → TAHOMETER
 		GPIO_PinState state = HAL_GPIO_ReadPin(IN2_GPIO_Port, IN2_Pin);
 		mirror_in2_to_tachometer(state);
+		uint32_t elapsed_us = read_period_snapshot();
 
 		// 2) Start timer if IN2 fall
 		if (state == GPIO_PIN_RESET)
 		{
-			uint32_t period_us = read_period_snapshot();
-
-		    if (is_first_fall)
-		    {
-		    	last_period_us = period_us;
-		    	is_rpm_update_needed = true;
-		    }
-
-		    is_first_fall = true;					// not first
+			if(have_prev_fall)
+			{
+				period_us = elapsed_us;
+				period_updated = true;
+			}
+			have_prev_fall = true;
 
 		    // clean timer atomic
 		    tim_atomic_clear(&htim14, &tim14_overflows);
@@ -226,7 +229,10 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-    if (htim->Instance == TIM14) {
+    if (htim->Instance == TIM16) {
+        TIM16_PeriodElapsedHandler();
+    }
+    else if (htim->Instance == TIM14) {
         tim14_overflows++;
     }
 }
@@ -255,34 +261,20 @@ static inline void mirror_in2_to_tachometer(GPIO_PinState state)
 }
 
 
-static inline void update_rpm_if_needed(void)
-{
-    if (!is_rpm_update_needed) return;
-    is_rpm_update_needed = false;
-
-    const uint32_t p = last_period_us;
-    if (p > PERIOD_MIN_US && p < PERIOD_MAX_US) {
-        last_rpm = RPM_COEFF / (float)p;   // pulses_per_rev = 1
-    } else {
-        // last_rpm = 0;
-    }
-}
-
-
 static inline void tim_atomic_clear(TIM_HandleTypeDef *htim,
                                     volatile uint32_t *overflow_counter)
 {
     // Stop Update IRQ for this timer
     __HAL_TIM_DISABLE_IT(htim, TIM_IT_UPDATE);
 
+    // Clean flag
+    __HAL_TIM_CLEAR_IT(htim, TIM_IT_UPDATE);
+
     // Clean counter
     __HAL_TIM_SET_COUNTER(htim, 0);
 
     // Clean external counter (overflow)
     *overflow_counter = 0;
-
-    // Clean flag
-    __HAL_TIM_CLEAR_IT(htim, TIM_IT_UPDATE);
 
     // Start Update IRQ
     __HAL_TIM_ENABLE_IT(htim, TIM_IT_UPDATE);
