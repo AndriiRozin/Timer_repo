@@ -171,13 +171,11 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
   RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL6;
   RCC_OscInitStruct.PLL.PREDIV = RCC_PREDIV_DIV1;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-  {
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
     Error_Handler();
   }
 
-  /** Initializes the CPU, AHB and APB buses clocks
-  */
+  /** Initializes the CPU, AHB and APB buses clocks */
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
                               |RCC_CLOCKTYPE_PCLK1;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
@@ -190,13 +188,11 @@ void SystemClock_Config(void)
   }
   PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_USART1;
   PeriphClkInit.Usart1ClockSelection = RCC_USART1CLKSOURCE_PCLK1;
-  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
-  {
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK) {
     Error_Handler();
   }
 
-  /** Enables the Clock Security System
-  */
+  /** Enables the Clock Security System */
   HAL_RCC_EnableCSS();
 }
 
@@ -204,18 +200,15 @@ void SystemClock_Config(void)
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-    if (GPIO_Pin == IN2_Pin)
-    {
+    if (GPIO_Pin == IN2_Pin) {
     	// 1) Mirroring IN2 → TAHOMETER
 		GPIO_PinState state = HAL_GPIO_ReadPin(IN2_GPIO_Port, IN2_Pin);
 		mirror_in2_to_tachometer(state);
 		uint32_t elapsed_us = read_period_snapshot();
 
 		// 2) Start timer if IN2 fall
-		if (state == GPIO_PIN_RESET)
-		{
-			if(have_prev_fall)
-			{
+		if (state == GPIO_PIN_RESET) {
+			if(have_prev_fall) {
 				period_us = elapsed_us;
 				period_updated = true;
 			}

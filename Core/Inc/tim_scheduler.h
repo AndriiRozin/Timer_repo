@@ -56,7 +56,11 @@ typedef enum {
     TIMER_ROLE_DELAY_START,
     TIMER_ROLE_DELAY_CHUNK,
     TIMER_ROLE_DWELL_END,
-    TIMER_ROLE_SPARK_END
+    TIMER_ROLE_SPARK_END,
+
+	TIMER_ROLE_RECOVERY,
+	TIMER_ROLE_GAP_NEXT_DWELL
+
 } TimerRole;
 
 extern volatile TimerRole current_timer_role;

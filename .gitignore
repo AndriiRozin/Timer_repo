@@ -1,0 +1,25 @@
+# STM32CubeIDE / Eclipse project files
+.cproject
+.project
+
+
+# Build directories
+Debug/
+Release/
+Build/
+.settings/
+
+
+# Build artifacts
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+
+# Launch configurations (local IDE settings)
+*.launch
+
+
